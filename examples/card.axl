@@ -1,0 +1,5 @@
+AXL/1  A1 · REVIEW · NEED jane:approve
+ASK    Review the Acme Co report draft before anyone sends it.
+EV     file:docs/report.md
+RISK   med · REVERSIBLE yes · TOUCHES client
+NOTE   Draft only; nothing has been sent to Acme Co.

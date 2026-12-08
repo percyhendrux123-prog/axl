@@ -1,0 +1,4 @@
+AXL/1  B2 · BLOCKED · NEED jane:input
+ASK    Choose which of the two report layouts the builder should use.
+EV     file:docs/report.md  file:README.md
+RISK   low · REVERSIBLE yes · TOUCHES none

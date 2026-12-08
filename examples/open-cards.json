@@ -1,0 +1,5 @@
+[
+  "AXL/1  A1 · REVIEW · NEED jane:approve\nASK    Review the Acme Co report draft before anyone sends it.\nEV     file:docs/report.md\nRISK   med · REVERSIBLE yes · TOUCHES client",
+  "AXL/1  B2 · BLOCKED · NEED jane:input\nASK    Choose which of the two report layouts the builder should use.\nEV     file:docs/report.md\nRISK   low · REVERSIBLE yes · TOUCHES none",
+  "AXL/1  C3 · RUNNING · NEED builder:look\nASK    Compare the draft totals with the source sheet.\nEV     file:docs/report.md\nRISK   low · REVERSIBLE yes · TOUCHES none"
+]

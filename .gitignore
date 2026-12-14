@@ -1,3 +1,7 @@
 __pycache__/
 *.py[cod]
 logs/
+
+# site-specific settings stay out of the repo
+*.local.md
+local/

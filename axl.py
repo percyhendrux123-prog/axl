@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 from typing import Callable, Optional, Tuple, Union
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -27,6 +28,8 @@ PROFILE = r"[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*"
 # The name a bare reply (`go`, `why`, ...) is routed to. Any PROFILE-shaped word
 # works as NEED who; this only chooses which one counts as "the human owner".
 DEFAULT_OWNER = "owner"
+# Upper bound, in seconds, for one url: request from start to finish.
+NET_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -181,13 +184,13 @@ def from_english(english: str) -> Card:
     """
     lines = english.split("\n")
     try:
-        header = re.fullmatch(r"Card (.+) is (.+)\.", lines[0])
+        header = re.fullmatch(r"Card ([^ ]+) is (.+)\.", lines[0])
         code, state = header.groups() if header else ("", "")
         state = {v: k for k, v in STATE_ENGLISH.items()}[state]
         if lines[1] == "Needs no one to act.":
             who, what = "none", "none"
         else:
-            need = re.fullmatch(r"Needs (.+) to (.+)\.", lines[1])
+            need = re.fullmatch(r"Needs ([^ ]+) to ([^ ]+)\.", lines[1])
             who, what = need.groups() if need else ("", "")
         ask = json.loads(lines[2].removeprefix("Ask: "))
         evidence = []
@@ -198,7 +201,7 @@ def from_english(english: str) -> Card:
                 raise ValueError("malformed evidence sentence")
             evidence.append(Evidence(match[1], json.loads(match[2])))
             index += 1
-        risk = re.fullmatch(r"Risk is (.+); reversible: (.+); touches: (.+)\.", lines[index])
+        risk = re.fullmatch(r"Risk is ([^;]+); reversible: ([^;]+); touches: ([^;]+)\.", lines[index])
         if not risk or risk[2] not in ("yes", "no"):
             raise ValueError("malformed risk sentence")
         note = json.loads(lines[index + 1].removeprefix("Note: ")) if index + 1 < len(lines) else None
@@ -297,6 +300,43 @@ class LocalResolver:
                        for t in tasks)
         return False
 
+    def _get_ok(self, handle):
+        """One GET, True only for a 2xx that arrives within NET_SECONDS.
+
+        The socket timeout bounds each read, not the whole request, so the
+        request runs in a daemon thread that is abandoned at the deadline.
+        """
+        answer, failure = [], []
+
+        def fetch():
+            try:
+                if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in handle):
+                    return
+                url = urlsplit(handle)
+                if url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None:
+                    return
+                # No ambient proxy, authentication handler, or redirect (including HTTPS -> HTTP).
+                request = Request(handle, headers={"User-Agent": "axl/1"}, method="GET")
+                with build_opener(ProxyHandler({}), _NoRedirect(),
+                                  HTTPSHandler(context=self.ssl_context)).open(request, timeout=NET_SECONDS) as response:
+                    answer.append(200 <= response.status < 300)
+            except HTTPError as exc:
+                # open() raised before entering the response context manager.
+                exc.close()
+            except (OSError, ValueError, HTTPException):
+                pass
+            except Exception as exc:
+                failure.append(exc)
+
+        worker = threading.Thread(target=fetch, daemon=True)
+        worker.start()
+        worker.join(NET_SECONDS)
+        if worker.is_alive():
+            return False
+        if failure:
+            raise failure[0]
+        return answer == [True]
+
     def __call__(self, evidence: Evidence) -> bool:
         if evidence.type in ("file", "shot", "test"):
             path = (self.root / evidence.handle).resolve()
@@ -351,23 +391,7 @@ class LocalResolver:
             except (sqlite3.Error, OSError, ValueError):
                 return False
         if evidence.type == "url" and self.net:
-            try:
-                if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in evidence.handle):
-                    return False
-                url = urlsplit(evidence.handle)
-                if url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None:
-                    return False
-                # No ambient proxy, authentication handler, or redirect (including HTTPS -> HTTP).
-                request = Request(evidence.handle, headers={"User-Agent": "axl/1"}, method="GET")
-                with build_opener(ProxyHandler({}), _NoRedirect(),
-                                  HTTPSHandler(context=self.ssl_context)).open(request, timeout=10) as response:
-                    return 200 <= response.status < 300
-            except HTTPError as exc:
-                # open() raised before entering the response context manager.
-                exc.close()
-                return False
-            except (OSError, ValueError, HTTPException):
-                return False
+            return self._get_ok(evidence.handle)
         return False
 
 
@@ -439,7 +463,9 @@ def parse_reply(text: str, open_cards, owner: str = DEFAULT_OWNER) -> Union[Repl
     if len({c.code for c in cards}) != len(cards):
         return UNPARSED
     # Only ASCII code/action case varies; never repair spacing or dictation.
-    if any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in text):
+    # Lone surrogates (undecodable argument bytes) are not text and cannot be printed.
+    if any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0xD800 <= ord(c) <= 0xDFFF or
+           c in "\u2028\u2029" for c in text):
         return UNPARSED
     match = re.fullmatch(r"(?:(" + CODE + r") )?(go|no|hold|why|show|change: (.+))",
                          text, re.IGNORECASE | re.ASCII)

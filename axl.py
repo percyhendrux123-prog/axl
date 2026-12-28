@@ -33,6 +33,8 @@ DEFAULT_OWNER = "owner"
 NET_SECONDS = 10
 # The same for one card: lookup in a SQLite export.
 SQL_SECONDS = 10
+# Largest JSON export read, in bytes.
+MAX_EXPORT = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -256,11 +258,15 @@ def _wal_absent_or_empty(board):
     return stat.S_ISREG(metadata.st_mode) and metadata.st_size == 0
 
 
-def _has_row(database, query, parameters):
-    """True when the query finds a row. A crafted export can hold a view that never ends."""
-    deadline = time.monotonic() + SQL_SECONDS
-    database.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
-    return database.execute(query, parameters).fetchone() is not None
+def _has_row(uri, query, parameters, deadline):
+    """True when the query finds a row before the deadline, waiting for a locked file included.
+
+    A crafted export can hold a view that never ends.
+    """
+    with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline - time.monotonic()))) as database:
+        database.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
+        found = database.execute(query, parameters).fetchone() is not None
+        return found and time.monotonic() <= deadline
 
 
 class LocalResolver:
@@ -286,11 +292,13 @@ class LocalResolver:
         """
         try:
             with open(self.kanban, "rb") as stream:
-                raw = stream.read(64 * 1024 * 1024)
+                raw = stream.read(MAX_EXPORT + 1)
         except OSError:
             return None
         if not raw.lstrip()[:1] in (b"[", b"{"):
             return None
+        if len(raw) > MAX_EXPORT:
+            return []
         try:
             data = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError):
@@ -314,9 +322,11 @@ class LocalResolver:
         """One GET, True only for a 2xx that arrives within NET_SECONDS.
 
         The socket timeout bounds each read, not the whole request, so the
-        request runs in a daemon thread that is abandoned at the deadline.
+        request runs in a daemon thread that is abandoned at the deadline. An
+        answer counts by when it came, not by when this thread looks at it.
         """
         answer, failure = [], []
+        deadline = time.monotonic() + NET_SECONDS
 
         def fetch():
             try:
@@ -329,7 +339,8 @@ class LocalResolver:
                 request = Request(handle, headers={"User-Agent": "axl/1"}, method="GET")
                 with build_opener(ProxyHandler({}), _NoRedirect(),
                                   HTTPSHandler(context=self.ssl_context)).open(request, timeout=NET_SECONDS) as response:
-                    answer.append(200 <= response.status < 300)
+                    good = 200 <= response.status < 300
+                    answer.append(good and time.monotonic() <= deadline)
             except HTTPError as exc:
                 # open() raised before entering the response context manager.
                 exc.close()
@@ -340,7 +351,7 @@ class LocalResolver:
 
         worker = threading.Thread(target=fetch, daemon=True)
         worker.start()
-        worker.join(NET_SECONDS)
+        worker.join(max(0, deadline - time.monotonic()))
         if worker.is_alive():
             return False
         if failure:
@@ -386,16 +397,15 @@ class LocalResolver:
                 return False
             try:
                 uri = self.kanban.as_uri() + "?mode=ro"
+                deadline = time.monotonic() + SQL_SECONDS
                 try:
-                    with closing(sqlite3.connect(uri, uri=True)) as database:
-                        return _has_row(database, query, parameters)
+                    return _has_row(uri, query, parameters, deadline)
                 except sqlite3.OperationalError as exc:
                     # Some Apple SQLite builds cannot read a clean WAL backup
                     # without sidecars. Never ignore an existing nonempty WAL.
                     if str(exc) != "unable to open database file" or not _wal_absent_or_empty(self.kanban):
                         return False
-                with closing(sqlite3.connect(uri + "&immutable=1", uri=True)) as database:
-                    exists = _has_row(database, query, parameters)
+                exists = _has_row(uri + "&immutable=1", query, parameters, deadline)
                 # Reject a WAL that appeared/grew while the fallback was reading.
                 return _wal_absent_or_empty(self.kanban) and exists
             except (sqlite3.Error, OSError, ValueError):

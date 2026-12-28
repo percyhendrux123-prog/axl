@@ -199,7 +199,8 @@ an agent's instructions so it writes valid cards.
 - After the 10-second limit an abandoned request can stay open until the process
   ends.
 - A JSON export over 64 MiB is unresolved.
-- A SQLite query stops after 10 seconds and the handle is unresolved.
+- A SQLite lookup stops after 10 seconds, waiting for a locked file included, and
+  the handle is unresolved.
 
 **Text**
 

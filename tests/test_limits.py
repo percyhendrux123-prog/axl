@@ -2,13 +2,14 @@ import io
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,6 +50,34 @@ class ReplyTextTests(unittest.TestCase):
 
 
 class TotalDeadlineTests(unittest.TestCase):
+    def test_an_answer_that_came_late_does_not_count_even_if_the_thread_is_done(self):
+        class Answer:
+            status = 204
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def answer_after(delay):
+            def respond(*args, **options):
+                time.sleep(delay)
+                return Answer()
+            return respond
+
+        real = threading.Thread.join
+
+        def paused(thread, timeout=None):  # this thread gets no time until the worker is long done
+            real(thread, timeout)
+            real(thread, 5)
+
+        resolver = axl.LocalResolver(ROOT, net=True)
+        for delay, expected in ((0, True), (0.5, False)):
+            opened = patch("urllib.request.OpenerDirector.open", side_effect=answer_after(delay))
+            with patch("axl.NET_SECONDS", 0.3), opened, patch.object(threading.Thread, "join", paused):
+                self.assertIs(resolver(axl.Evidence("url", "https://fixture.invalid/")), expected)
+
     def test_a_request_that_outlives_the_deadline_is_unresolved(self):
         release = threading.Event()
         self.addCleanup(release.set)
@@ -172,6 +201,45 @@ class ExportTests(unittest.TestCase):
     def test_export_past_64_mib_is_unresolved(self):
         self.assertTrue(self.resolve(b'[{"id": "t_one"}]'))
         self.assertFalse(self.resolve(b"[" + b" " * (64 * 1024 * 1024) + b'{"id": "t_one"}]'))
+
+
+    def test_one_byte_past_the_limit_is_unresolved_even_when_the_start_is_valid(self):
+        for limit in (64 * 1024 * 1024, 4096):
+            with patch("axl.MAX_EXPORT", limit, create=True):
+                full = b'[{"id": "t_one"}]'.ljust(limit)
+                self.assertTrue(self.resolve(full))
+                self.assertFalse(self.resolve(full + b"x"))
+                self.assertFalse(self.resolve(full + b" "))
+
+
+class LockedBoardTests(unittest.TestCase):
+    def board(self, temp):
+        path = Path(temp) / "board.sqlite"
+        writer = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
+        writer.execute("CREATE TABLE tasks (id TEXT, title TEXT)")
+        writer.execute("INSERT INTO tasks VALUES ('t_1', 'x')")
+        return path, writer
+
+    def test_waiting_for_a_locked_board_counts_against_the_limit(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            path, writer = self.board(temp)
+            with closing(writer):
+                check = axl.LocalResolver(temp, kanban=path)
+                self.assertTrue(check(axl.Evidence("card", "t_1")))
+                writer.execute("BEGIN EXCLUSIVE")
+                release = threading.Timer(0.4, writer.execute, ("COMMIT",))
+                release.start()
+                with patch("axl.SQL_SECONDS", 0.1):
+                    self.assertFalse(check(axl.Evidence("card", "t_1")))
+                release.join()
+                self.assertTrue(check(axl.Evidence("card", "t_1")))
+
+    def test_a_row_found_after_the_limit_does_not_count(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            path, writer = self.board(temp)
+            writer.close()
+            with patch("axl.SQL_SECONDS", -1):
+                self.assertFalse(axl.LocalResolver(temp, kanban=path)(axl.Evidence("card", "t_1")))
 
 
 class NetworkRuleTests(unittest.TestCase):

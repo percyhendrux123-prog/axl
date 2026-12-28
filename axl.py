@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from typing import Callable, Optional, Tuple, Union
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -30,6 +31,8 @@ PROFILE = r"[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*"
 DEFAULT_OWNER = "owner"
 # Upper bound, in seconds, for one url: request from start to finish.
 NET_SECONDS = 10
+# The same for one card: lookup in a SQLite export.
+SQL_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -253,6 +256,13 @@ def _wal_absent_or_empty(board):
     return stat.S_ISREG(metadata.st_mode) and metadata.st_size == 0
 
 
+def _has_row(database, query, parameters):
+    """True when the query finds a row. A crafted export can hold a view that never ends."""
+    deadline = time.monotonic() + SQL_SECONDS
+    database.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
+    return database.execute(query, parameters).fetchone() is not None
+
+
 class LocalResolver:
     """Read-only evidence: root-bounded artifacts, explicit repo/board/HTTPS.
 
@@ -378,14 +388,14 @@ class LocalResolver:
                 uri = self.kanban.as_uri() + "?mode=ro"
                 try:
                     with closing(sqlite3.connect(uri, uri=True)) as database:
-                        return database.execute(query, parameters).fetchone() is not None
+                        return _has_row(database, query, parameters)
                 except sqlite3.OperationalError as exc:
                     # Some Apple SQLite builds cannot read a clean WAL backup
                     # without sidecars. Never ignore an existing nonempty WAL.
                     if str(exc) != "unable to open database file" or not _wal_absent_or_empty(self.kanban):
                         return False
                 with closing(sqlite3.connect(uri + "&immutable=1", uri=True)) as database:
-                    exists = database.execute(query, parameters).fetchone() is not None
+                    exists = _has_row(database, query, parameters)
                 # Reject a WAL that appeared/grew while the fallback was reading.
                 return _wal_absent_or_empty(self.kanban) and exists
             except (sqlite3.Error, OSError, ValueError):

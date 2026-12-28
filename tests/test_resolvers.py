@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -200,6 +201,18 @@ class CardResolverTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("unresolved evidence card:B2", result.stdout)
             self.assertFalse((real / "no-target.sqlite").exists())
+
+    def test_endless_view_named_tasks_is_unresolved_in_bounded_time(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            board = Path(temporary) / "board.sqlite"
+            with closing(sqlite3.connect(str(board))) as database:
+                database.execute("CREATE VIEW tasks AS WITH RECURSIVE n(id, title) AS (SELECT 'x', 'x' UNION ALL "
+                                 "SELECT id, title FROM n) SELECT id, title FROM n")
+                database.commit()
+            with patch("axl.SQL_SECONDS", 0.2):
+                started = time.monotonic()
+                self.assertFalse(axl.LocalResolver(Path(temporary), kanban=board)(axl.Evidence("card", "t_0badc0de")))
+            self.assertLess(time.monotonic() - started, 5)
 
     def test_absent_bad_or_unconfigured_boards_stay_red(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as temp:
@@ -410,6 +423,9 @@ class CardResolverTests(unittest.TestCase):
             closed = []
 
             class DeferredOpenFailure:
+                def set_progress_handler(self, *args):
+                    pass
+
                 def execute(self, *args):
                     raise sqlite3.OperationalError("unable to open database file")
 

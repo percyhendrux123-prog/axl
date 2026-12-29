@@ -88,9 +88,9 @@ checker (`axl.py`) does the following:
   `mode=ro&immutable=1` is made only when `-wal` is absent or an empty regular
   file, and rechecked afterwards; any other WAL state, or any other error, stays
   unresolved. Use stable, consistent copies; the check takes no locks.
-- `url:<https-url>`: only with `--net`. GET, 10-second timeout, User-Agent
-  `axl/1`, normal TLS verification, a 2xx response. No redirects, ambient
-  proxies, or URL credentials. Plain HTTP is not accepted. Without `--net` no
+- `url:<https-url>`: only with `--net`. GET, 10-second timeout for the whole
+  request, User-Agent `axl/1`, normal TLS verification, a 2xx response. No
+  redirects, ambient proxies, or URL credentials. Plain HTTP is not accepted. Without `--net` no
   connection is opened.
 
 Missing files or rows, unavailable sources, invalid URLs, TLS or network

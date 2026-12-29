@@ -2,8 +2,9 @@
 
 AXL is a five-line status card that an agent writes at the top of its output and
 a small script checks. The card says what state the work is in, who it needs
-something from, and what proof exists. The script only reads. It never runs
-anything and it never grants permission to act.
+something from, and what proof exists. The script only reads. It runs nothing
+that a card names (to check `commit:` it calls `git`), and it never grants
+permission to act.
 
 ```text
 AXL/1  A1 · REVIEW · NEED jane:approve
@@ -19,7 +20,8 @@ Agent output is usually long. A person scanning ten of them wants three things
 before anything else: what state is this in, does it need me, and is there proof.
 When every output starts with the same card, those answers are in the first five
 lines, in the same place, in the same words. The checker then confirms that the
-proof named in the card exists, so "done" cannot quietly mean "said so".
+proof named in the card exists, so "done" has to point at something that is
+there.
 
 ## The card
 
@@ -88,7 +90,9 @@ python3 -m unittest discover -s tests         # tests run offline
 ```
 
 Exit codes: 0 for GREEN, LEGACY, rendered text or a parsed reply; 1 for RED or
-UNPARSED; 2 for an unreadable input.
+UNPARSED; 2 for a card or English file that cannot be read. An unreadable
+`--cards` file is `UNPARSED` (1). Because LEGACY also exits 0, a gate must look
+for output starting with `GREEN:`, not only at the exit code.
 
 ## Where proof is looked up
 
@@ -100,7 +104,7 @@ The check reads only what you point it at.
 | `test:` | a saved, non-empty log file exists inside `--root`; it is never run or read for results |
 | `commit:` | the hash is a commit in `--repo` |
 | `card:` | the code or id is in the task export given as `--kanban`: a JSON file (`[{"id": "t_1", "title": "A1 · Report"}]`) or a SQLite file with a `tasks(id, title)` table |
-| `url:` | only with `--net`: an HTTPS GET returns 2xx, no redirects |
+| `url:` | only with `--net`: an HTTPS GET returns 2xx within 10 seconds, no redirects |
 
 If a source is not supplied, handles of that type are unresolved and the card is
 RED. Cards that use only `file:` need no setup at all.
@@ -159,6 +163,51 @@ NOTE   Footer change is in the report file; no one needs to act.
 
 [AGENTS.md](AGENTS.md) is a short instruction block you can drop into
 an agent's instructions so it writes valid cards.
+
+## Known limits
+
+**What GREEN does not tell you**
+
+- Only that each handle exists. A `file:` or `test:` handle can be any file (a
+  test log only has to be non-empty), including one the card's writer just made,
+  or the card itself.
+- `card:` means the task is in the export, whatever its status. Whoever can
+  write the export decides what is in it.
+- `commit:` accepts any commit object stored in the repository, reachable from a
+  branch or not. A folder inside a repository uses that repository, and `git`
+  reads the repository's own config.
+- `url:` means something answered 2xx. The content is not read.
+
+**For a gate built on the checker**
+
+- Text that only resembles a card is LEGACY, which exits 0: a look-alike letter
+  in `AXL`, a zero-width character first, a code fence, or a line of prose above
+  the card. A card saved with a byte-order mark is RED.
+- The file checked must hold one card and nothing else.
+- Point `--root` at a narrow folder. It defaults to the working directory.
+- A hard link inside `--root` to a file outside it resolves. Letter case follows
+  the disk, so a path can resolve on macOS and not on Linux.
+- Files and tasks can change after the check.
+
+**Network and size**
+
+- With `--net`, addresses are not filtered: a card can make the checker request
+  `localhost`, a private network or a link-local address, with its query string.
+  Do not use `--net` on cards from someone you don't trust.
+- There is one request per `url:` handle and no cap on the number of handles or
+  the size of a card, so a large card can take a long time.
+- After the 10-second limit an abandoned request can stay open until the process
+  ends.
+- A JSON export over 64 MiB is unresolved.
+- A SQLite lookup stops after 10 seconds, waiting for a locked file included, and
+  the handle is unresolved.
+
+**Text**
+
+- ASK and NOTE are kept as written, including zero-width and direction-changing
+  characters and letters that look like other letters.
+- A parsed reply says what was typed, not who typed it.
+- Windows is not tested.
 
 ## License
 

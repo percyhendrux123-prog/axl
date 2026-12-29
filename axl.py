@@ -12,6 +12,8 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
+import time
 from typing import Callable, Optional, Tuple, Union
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -27,6 +29,12 @@ PROFILE = r"[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*"
 # The name a bare reply (`go`, `why`, ...) is routed to. Any PROFILE-shaped word
 # works as NEED who; this only chooses which one counts as "the human owner".
 DEFAULT_OWNER = "owner"
+# Upper bound, in seconds, for one url: request from start to finish.
+NET_SECONDS = 10
+# The same for one card: lookup in a SQLite export.
+SQL_SECONDS = 10
+# Largest JSON export read, in bytes.
+MAX_EXPORT = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -181,13 +189,13 @@ def from_english(english: str) -> Card:
     """
     lines = english.split("\n")
     try:
-        header = re.fullmatch(r"Card (.+) is (.+)\.", lines[0])
+        header = re.fullmatch(r"Card ([^ ]+) is (.+)\.", lines[0])
         code, state = header.groups() if header else ("", "")
         state = {v: k for k, v in STATE_ENGLISH.items()}[state]
         if lines[1] == "Needs no one to act.":
             who, what = "none", "none"
         else:
-            need = re.fullmatch(r"Needs (.+) to (.+)\.", lines[1])
+            need = re.fullmatch(r"Needs ([^ ]+) to ([^ ]+)\.", lines[1])
             who, what = need.groups() if need else ("", "")
         ask = json.loads(lines[2].removeprefix("Ask: "))
         evidence = []
@@ -198,7 +206,7 @@ def from_english(english: str) -> Card:
                 raise ValueError("malformed evidence sentence")
             evidence.append(Evidence(match[1], json.loads(match[2])))
             index += 1
-        risk = re.fullmatch(r"Risk is (.+); reversible: (.+); touches: (.+)\.", lines[index])
+        risk = re.fullmatch(r"Risk is ([^;]+); reversible: ([^;]+); touches: ([^;]+)\.", lines[index])
         if not risk or risk[2] not in ("yes", "no"):
             raise ValueError("malformed risk sentence")
         note = json.loads(lines[index + 1].removeprefix("Note: ")) if index + 1 < len(lines) else None
@@ -250,6 +258,17 @@ def _wal_absent_or_empty(board):
     return stat.S_ISREG(metadata.st_mode) and metadata.st_size == 0
 
 
+def _has_row(uri, query, parameters, deadline):
+    """True when the query finds a row before the deadline, waiting for a locked file included.
+
+    A crafted export can hold a view that never ends.
+    """
+    with closing(sqlite3.connect(uri, uri=True, timeout=max(0, deadline - time.monotonic()))) as database:
+        database.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
+        found = database.execute(query, parameters).fetchone() is not None
+        return found and time.monotonic() <= deadline
+
+
 class LocalResolver:
     """Read-only evidence: root-bounded artifacts, explicit repo/board/HTTPS.
 
@@ -273,11 +292,13 @@ class LocalResolver:
         """
         try:
             with open(self.kanban, "rb") as stream:
-                raw = stream.read(64 * 1024 * 1024)
+                raw = stream.read(MAX_EXPORT + 1)
         except OSError:
             return None
         if not raw.lstrip()[:1] in (b"[", b"{"):
             return None
+        if len(raw) > MAX_EXPORT:
+            return []
         try:
             data = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError):
@@ -296,6 +317,46 @@ class LocalResolver:
             return any(isinstance(t.get("title"), str) and t["title"].startswith(handle + " ·")
                        for t in tasks)
         return False
+
+    def _get_ok(self, handle):
+        """One GET, True only for a 2xx that arrives within NET_SECONDS.
+
+        The socket timeout bounds each read, not the whole request, so the
+        request runs in a daemon thread that is abandoned at the deadline. An
+        answer counts by when it came, not by when this thread looks at it.
+        """
+        answer, failure = [], []
+        deadline = time.monotonic() + NET_SECONDS
+
+        def fetch():
+            try:
+                if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in handle):
+                    return
+                url = urlsplit(handle)
+                if url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None:
+                    return
+                # No ambient proxy, authentication handler, or redirect (including HTTPS -> HTTP).
+                request = Request(handle, headers={"User-Agent": "axl/1"}, method="GET")
+                with build_opener(ProxyHandler({}), _NoRedirect(),
+                                  HTTPSHandler(context=self.ssl_context)).open(request, timeout=NET_SECONDS) as response:
+                    good = 200 <= response.status < 300
+                    answer.append(good and time.monotonic() <= deadline)
+            except HTTPError as exc:
+                # open() raised before entering the response context manager.
+                exc.close()
+            except (OSError, ValueError, HTTPException):
+                pass
+            except Exception as exc:
+                failure.append(exc)
+
+        worker = threading.Thread(target=fetch, daemon=True)
+        worker.start()
+        worker.join(max(0, deadline - time.monotonic()))
+        if worker.is_alive():
+            return False
+        if failure:
+            raise failure[0]
+        return answer == [True]
 
     def __call__(self, evidence: Evidence) -> bool:
         if evidence.type in ("file", "shot", "test"):
@@ -336,38 +397,21 @@ class LocalResolver:
                 return False
             try:
                 uri = self.kanban.as_uri() + "?mode=ro"
+                deadline = time.monotonic() + SQL_SECONDS
                 try:
-                    with closing(sqlite3.connect(uri, uri=True)) as database:
-                        return database.execute(query, parameters).fetchone() is not None
+                    return _has_row(uri, query, parameters, deadline)
                 except sqlite3.OperationalError as exc:
                     # Some Apple SQLite builds cannot read a clean WAL backup
                     # without sidecars. Never ignore an existing nonempty WAL.
                     if str(exc) != "unable to open database file" or not _wal_absent_or_empty(self.kanban):
                         return False
-                with closing(sqlite3.connect(uri + "&immutable=1", uri=True)) as database:
-                    exists = database.execute(query, parameters).fetchone() is not None
+                exists = _has_row(uri + "&immutable=1", query, parameters, deadline)
                 # Reject a WAL that appeared/grew while the fallback was reading.
                 return _wal_absent_or_empty(self.kanban) and exists
             except (sqlite3.Error, OSError, ValueError):
                 return False
         if evidence.type == "url" and self.net:
-            try:
-                if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in evidence.handle):
-                    return False
-                url = urlsplit(evidence.handle)
-                if url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None:
-                    return False
-                # No ambient proxy, authentication handler, or redirect (including HTTPS -> HTTP).
-                request = Request(evidence.handle, headers={"User-Agent": "axl/1"}, method="GET")
-                with build_opener(ProxyHandler({}), _NoRedirect(),
-                                  HTTPSHandler(context=self.ssl_context)).open(request, timeout=10) as response:
-                    return 200 <= response.status < 300
-            except HTTPError as exc:
-                # open() raised before entering the response context manager.
-                exc.close()
-                return False
-            except (OSError, ValueError, HTTPException):
-                return False
+            return self._get_ok(evidence.handle)
         return False
 
 
@@ -439,7 +483,9 @@ def parse_reply(text: str, open_cards, owner: str = DEFAULT_OWNER) -> Union[Repl
     if len({c.code for c in cards}) != len(cards):
         return UNPARSED
     # Only ASCII code/action case varies; never repair spacing or dictation.
-    if any(ord(c) < 32 or 127 <= ord(c) <= 159 or c in "\u2028\u2029" for c in text):
+    # Lone surrogates (undecodable argument bytes) are not text and cannot be printed.
+    if any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0xD800 <= ord(c) <= 0xDFFF or
+           c in "\u2028\u2029" for c in text):
         return UNPARSED
     match = re.fullmatch(r"(?:(" + CODE + r") )?(go|no|hold|why|show|change: (.+))",
                          text, re.IGNORECASE | re.ASCII)
